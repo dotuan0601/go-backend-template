@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -48,5 +49,18 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
+	cfg.applyEnvOverrides()
+
 	return &cfg, nil
+}
+
+// applyEnvOverrides lets environment variables override values from the
+// YAML file. Invalid values are ignored.
+func (c *Config) applyEnvOverrides() {
+
+	if v := os.Getenv("SERVER_PORT"); v != "" {
+		if p, err := strconv.Atoi(v); err == nil {
+			c.Server.Port = p
+		}
+	}
 }
