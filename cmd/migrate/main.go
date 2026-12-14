@@ -9,7 +9,7 @@ import (
 	_ "github.com/golang-migrate/migrate/v4/database/mysql"
 	_ "github.com/golang-migrate/migrate/v4/source/file"
 
-	"github.com/dotuan0601/go-backend-template/internal/config"
+	"github.com/dotuan0601/go-backend-template/internal/platform/config"
 )
 
 func main() {

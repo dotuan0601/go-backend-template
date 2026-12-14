@@ -1,3 +1,6 @@
+// Command api is the composition root: it builds the driven adapters,
+// injects them into the core services through ports, then plugs the core
+// into the driving adapters (HTTP server, background worker).
 package main
 
 import (
@@ -10,278 +13,137 @@ import (
 	"strconv"
 	"syscall"
 	"time"
-	"uuid"
 
-	"github.com/dotuan0601/go-backend-template/internal/config"
-	"github.com/dotuan0601/go-backend-template/internal/datasource/mysql"
-	"github.com/dotuan0601/go-backend-template/internal/datasource/redis"
-	"github.com/dotuan0601/go-backend-template/internal/handler"
-	"github.com/dotuan0601/go-backend-template/internal/logger"
-	"github.com/dotuan0601/go-backend-template/internal/middleware"
-	"github.com/dotuan0601/go-backend-template/internal/repository"
-	"github.com/dotuan0601/go-backend-template/internal/router"
-	"github.com/dotuan0601/go-backend-template/internal/service"
-	"github.com/dotuan0601/go-backend-template/internal/worker"
+	"github.com/google/uuid"
+
+	"github.com/dotuan0601/go-backend-template/internal/adapter/in/rest"
+	"github.com/dotuan0601/go-backend-template/internal/adapter/in/worker"
+	"github.com/dotuan0601/go-backend-template/internal/adapter/out/cache/redis"
+	"github.com/dotuan0601/go-backend-template/internal/adapter/out/email"
+	"github.com/dotuan0601/go-backend-template/internal/adapter/out/persistence/mysql"
+	"github.com/dotuan0601/go-backend-template/internal/core/service"
+	"github.com/dotuan0601/go-backend-template/internal/platform/config"
+	"github.com/dotuan0601/go-backend-template/internal/platform/logger"
 )
 
 func main() {
 
-	env := flag.String(
-		"env",
-		"dev",
-		"application environment",
-	)
+	env := flag.String("env", "dev", "application environment")
 
 	flag.Parse()
 
 	// =========================
-	// Config
+	// Config & logger
 	// =========================
 
-	configPath := fmt.Sprintf(
-		"configs/config-%s.yml",
-		*env,
-	)
-
-	cfg, err := config.Load(configPath)
-
+	cfg, err := config.Load(fmt.Sprintf("configs/config-%s.yml", *env))
 	if err != nil {
 		panic(err)
 	}
-
-	// =========================
-	// Logger
-	// =========================
 
 	log := logger.Init(*env)
 
 	// =========================
-	// Datasource
+	// Infrastructure
 	// =========================
 
-	mysqlDS, err := mysql.New(
-		cfg.MySQL,
-	)
-
+	mysqlDS, err := mysql.New(cfg.MySQL)
 	if err != nil {
-		log.Error(
-			"failed to init mysql",
-			"error",
-			err,
-		)
-
+		log.Error("failed to init mysql", "error", err)
 		panic(err)
 	}
 
 	defer func() {
-
 		if err := mysqlDS.Close(); err != nil {
-
-			log.Error(
-				"failed to close mysql",
-				"error",
-				err,
-			)
-
+			log.Error("failed to close mysql", "error", err)
 		}
-
 	}()
 
-	redisDS, err := redis.New(
-		cfg.Redis.Host,
-		cfg.Redis.Port,
-	)
-
+	redisDS, err := redis.New(cfg.Redis.Host, cfg.Redis.Port)
 	if err != nil {
-
-		log.Error(
-			"failed to init redis",
-			"error",
-			err,
-		)
-
+		log.Error("failed to init redis", "error", err)
 		panic(err)
 	}
 
 	defer redisDS.Close()
 
 	// =========================
-	// Repository
+	// Driven adapters (outbound)
 	// =========================
 
-	userRepository := repository.NewUserRepository(
-		mysqlDS.DB(),
-	)
-	jobRepository := repository.NewJobRepository(
-		mysqlDS.DB(),
-	)
+	userRepository := mysql.NewUserRepository(mysqlDS.DB())
+	jobRepository := mysql.NewJobRepository(mysqlDS.DB())
+	userCache := redis.NewUserCache(redisDS.Client(), log)
+	emailSender := email.NewLogSender(log)
 
 	// =========================
-	// Service
+	// Core (use cases)
 	// =========================
 
-	userService := service.NewUserService(
-		userRepository,
-		jobRepository,
-		redisDS.Client(),
-	)
-
-	workerID := fmt.Sprintf(
-		"worker-%s",
-		uuid.New().String(),
-	)
-
-	emailWorker := worker.NewEmailWorker(
-		jobRepository,
-		workerID,
-	)
-
-	emailWorker.Start(
-		context.Background(),
-	)
-
-	// =========================
-	// Handler
-	// =========================
-
-	healthHandler := handler.NewHealthHandler(
-		log,
-	)
-
-	userHandler := handler.NewUserHandler(
-		userService,
-		log,
-	)
-
+	userService := service.NewUserService(userRepository, jobRepository, userCache)
+	emailJobService := service.NewEmailJobService(jobRepository, emailSender)
 	statisticService := service.NewStatisticService()
 
-	statisticHandler := handler.NewStatisticHandler(
-		statisticService,
-	)
-
 	// =========================
-	// Router
+	// Driving adapters (inbound)
 	// =========================
 
-	mux := http.NewServeMux()
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
 
-	router.RegisterRoutes(
-		mux,
-		healthHandler,
-		userHandler,
-		statisticHandler,
-	)
-
-	// =========================
-	// Middleware
-	// =========================
-
-	httpHandler := middleware.RequestID(
-		mux,
-	)
-
-	httpHandler = middleware.Logger(
+	worker.NewEmailWorker(
+		emailJobService,
+		fmt.Sprintf("worker-%s", uuid.New().String()),
 		log,
-	)(
-		httpHandler,
-	)
-
-	// =========================
-	// HTTP Server
-	// =========================
+	).Start(workerCtx)
 
 	port := cfg.Server.Port
 	if envPort := os.Getenv("SERVER_PORT"); envPort != "" {
-
-		p, err := strconv.Atoi(envPort)
-
-		if err == nil {
-
+		if p, err := strconv.Atoi(envPort); err == nil {
 			port = p
 		}
 	}
 
-	addr := fmt.Sprintf(
-		":%d",
-		port,
-	)
+	addr := fmt.Sprintf(":%d", port)
 
 	server := &http.Server{
 		Addr:    addr,
-		Handler: httpHandler,
+		Handler: rest.NewHandler(log, userService, statisticService),
 	}
 
-	log.Info(
-		"starting api server",
-		"addr",
-		addr,
-	)
+	log.Info("starting api server", "addr", addr)
 
 	serverErr := make(chan error, 1)
 
 	go func() {
-
-		err := server.ListenAndServe()
-
-		if err != nil &&
-			err != http.ErrServerClosed {
-
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
-
 	}()
 
 	// =========================
-	// Shutdown signal
+	// Shutdown
 	// =========================
 
 	quit := make(chan os.Signal, 1)
 
-	signal.Notify(
-		quit,
-		syscall.SIGINT,
-		syscall.SIGTERM,
-	)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	select {
-
 	case err := <-serverErr:
-
-		log.Error(
-			"server error",
-			"error",
-			err,
-		)
-
+		log.Error("server error", "error", err)
 	case sig := <-quit:
-
-		log.Info(
-			"shutdown signal received",
-			"signal",
-			sig,
-		)
-
+		log.Info("shutdown signal received", "signal", sig)
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		5*time.Second,
-	)
+	stopWorker()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if err := server.Shutdown(ctx); err != nil {
-
-		log.Error(
-			"failed to shutdown server",
-			"error",
-			err,
-		)
-
+		log.Error("failed to shutdown server", "error", err)
 	}
 
-	log.Info(
-		"server stopped",
-	)
-
+	log.Info("server stopped")
 }
